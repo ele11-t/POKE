@@ -22,13 +22,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.viewmodel.compose.viewModel // 🚨 确保导入
 import androidx.palette.graphics.Palette
 import coil.compose.AsyncImage
-import coil.imageLoader
-import coil.request.ImageRequest
-import coil.request.SuccessResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
@@ -96,19 +96,30 @@ object RetrofitClient {
 object TranslationCache {
     val pokemonCnMap = mutableStateMapOf<Int, String>()
     val itemCnMap = mutableStateMapOf<Int, String>()
+
+    private val pokemonMutex = Mutex()
+    private val itemMutex = Mutex()
+
+    suspend fun putPokemon(id: Int, cnName: String) {
+        pokemonMutex.withLock { pokemonCnMap[id] = cnName }
+    }
+
+    suspend fun putItem(id: Int, cnName: String) {
+        itemMutex.withLock { itemCnMap[id] = cnName }
+    }
 }
 
 // ==========================================
-// 主控入口（注入系统跟随明暗主题）
+// 主控入口
 // ==========================================
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            PokeAppTheme { // 🚨 核心：使用公共明暗主题包裹
+            PokeAppTheme {
                 var currentTab by remember { mutableStateOf(0) }
                 Scaffold(
-                    containerColor = MaterialTheme.colorScheme.surface, // 自适应背景
+                    containerColor = MaterialTheme.colorScheme.surface,
                     bottomBar = {
                         NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceVariant) {
                             NavigationBarItem(selected = currentTab == 0, onClick = { currentTab = 0 }, icon = { Icon(Icons.Default.Pets, null) }, label = { Text("图鉴") })
@@ -120,7 +131,7 @@ class MainActivity : ComponentActivity() {
                 ) { paddingValues ->
                     Box(modifier = Modifier.padding(paddingValues)) {
                         when (currentTab) {
-                            0 -> PokemonTabScreen()
+                            0 -> PokemonTabScreen() // 🚨 里面会自动注入 ViewModel
                             1 -> FavoriteTabScreen()
                             2 -> ItemTabScreen()
                             3 -> WorldTabScreen()
@@ -133,61 +144,41 @@ class MainActivity : ComponentActivity() {
 }
 
 // ==========================================
-// 各大板块 UI 界面实现
+// 🚨 【完美蜕变】：极致精简的图鉴主界面
 // ==========================================
 @Composable
-fun PokemonTabScreen() {
-    val scope = rememberCoroutineScope()
-    val pokemonList = remember { mutableStateListOf<NamedResource>() }
-    var offset by remember { mutableIntStateOf(0) }
-    val pageSize = 20
-    var isPageLoading by remember { mutableStateOf(false) }
-    var hasMoreData by remember { mutableStateOf(true) }
+fun PokemonTabScreen(
+    // 🚨 核心注入：一行代码自动绑定或获取现有的 ViewModel 单例
+    viewModel: PokemonViewModel = viewModel()
+) {
     val gridState = rememberLazyGridState()
 
-    fun loadNextPage() {
-        if (isPageLoading || !hasMoreData) return
-        isPageLoading = true
-        scope.launch {
-            try {
-                val response = withContext(Dispatchers.IO) {
-                    RetrofitClient.apiService.getPokemonList(limit = pageSize, offset = offset)
-                }
-                if (response.results.isEmpty()) {
-                    hasMoreData = false
-                } else {
-                    pokemonList.addAll(response.results)
-                    offset += pageSize
-
-                    response.results.forEach { res ->
-                        launch(Dispatchers.IO) {
-                            if (!TranslationCache.pokemonCnMap.containsKey(res.id)) {
-                                try {
-                                    val sp = RetrofitClient.apiService.getPokemonSpeciesNames(res.id)
-                                    val cn = sp.names.find { (it.language.name == "zh-Hans" || it.language.name == "zh-hant") }?.name
-                                    if (cn != null) TranslationCache.pokemonCnMap[res.id] = cn
-                                } catch (e: Exception) {}
-                            }
-                        }
-                    }
-                }
-            } catch (e: Exception) { e.printStackTrace() } finally { isPageLoading = false }
-        }
-    }
-
-    LaunchedEffect(Unit) { if (pokemonList.isEmpty()) loadNextPage() }
-
+    // 智能预加载触发器：当快滑动到倒数第 4 个卡片时，通知 ViewModel 加载下一页
     val shouldLoadMore = remember {
         derivedStateOf {
             val lastVisibleItem = gridState.layoutInfo.visibleItemsInfo.lastOrNull() ?: return@derivedStateOf false
             lastVisibleItem.index >= gridState.layoutInfo.totalItemsCount - 4
         }
     }
-    LaunchedEffect(shouldLoadMore.value) { if (shouldLoadMore.value) loadNextPage() }
 
-    LazyVerticalGrid(state = gridState, columns = GridCells.Fixed(2), modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(6.dp)) {
-        items(pokemonList) { item -> PokemonPaletteCard(item) }
-        if (isPageLoading) {
+    LaunchedEffect(shouldLoadMore.value) {
+        if (shouldLoadMore.value) {
+            viewModel.loadNextPage()
+        }
+    }
+
+    LazyVerticalGrid(
+        state = gridState,
+        columns = GridCells.Fixed(2),
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(6.dp)
+    ) {
+        // 直接从大管家 ViewModel 里拿现成的数据源
+        items(viewModel.pokemonList) { item ->
+            PokemonPaletteCard(item)
+        }
+
+        if (viewModel.isPageLoading) {
             item(span = { GridItemSpan(maxLineSpan) }) {
                 Box(modifier = Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(modifier = Modifier.size(30.dp))
@@ -200,53 +191,46 @@ fun PokemonTabScreen() {
 @Composable
 fun PokemonPaletteCard(item: NamedResource) {
     val context = LocalContext.current
-    val isDark = isSystemInDarkTheme() // 感知当前是否是暗黑模式
-    // 白天模式下卡片默认白底，黑夜模式下默认深灰底
+    val isDark = isSystemInDarkTheme()
     val defaultCardColor = MaterialTheme.colorScheme.surfaceVariant
     var cardBgColor by remember { mutableStateOf(defaultCardColor) }
+
     val displayName = TranslationCache.pokemonCnMap[item.id] ?: item.name.replaceFirstChar { it.uppercase() }
 
-    // 当明暗模式切换或图片更新时重新通过 Palette 计算色彩
-    LaunchedEffect(item.pokemonImageUrl, isDark) {
-        withContext(Dispatchers.IO) {
-            try {
-                val loader = context.imageLoader
-                val request = ImageRequest.Builder(context).data(item.pokemonImageUrl).allowHardware(false).build()
-                val result = (loader.execute(request) as? SuccessResult)?.drawable
-                val bitmap = (result as? BitmapDrawable)?.bitmap
-                if (bitmap != null) {
-                    Palette.from(bitmap).generate { palette ->
-                        palette?.dominantSwatch?.rgb?.let { rgbColor ->
-                            // 💡 核心算法：白天模式用高透明彩色，暗黑模式下压暗彩色，保证看清文字
-                            cardBgColor = if (isDark) {
-                                Color(rgbColor).copy(alpha = 0.15f)
-                            } else {
-                                Color(rgbColor).copy(alpha = 0.12f)
-                            }
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                cardBgColor = defaultCardColor
-            }
-        }
-    }
-
     Card(
-        modifier = Modifier.fillMaxWidth().padding(5.dp).clickable {
-            val intent = android.content.Intent(context, DetailActivity::class.java).apply {
-                putExtra("POKEMON_ID", item.id)
-                putExtra("POKEMON_NAME", displayName)
-            }
-            context.startActivity(intent)
-        },
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(5.dp)
+            .clickable {
+                val intent = android.content.Intent(context, DetailActivity::class.java).apply {
+                    putExtra("POKEMON_ID", item.id)
+                    putExtra("POKEMON_NAME", displayName)
+                }
+                context.startActivity(intent)
+            },
         shape = RoundedCornerShape(12.dp),
         colors = CardDefaults.cardColors(containerColor = cardBgColor)
     ) {
         Column(modifier = Modifier.padding(12.dp).fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-            AsyncImage(model = item.pokemonImageUrl, contentDescription = null, modifier = Modifier.size(90.dp))
+            AsyncImage(
+                model = item.pokemonImageUrl,
+                contentDescription = null,
+                modifier = Modifier.size(90.dp),
+                onSuccess = { successResult ->
+                    val bitmap = (successResult.result.drawable as? BitmapDrawable)?.bitmap
+                    if (bitmap != null) {
+                        Palette.from(bitmap).generate { palette ->
+                            val rgbColor = palette?.dominantSwatch?.rgb
+                            if (rgbColor != null) {
+                                cardBgColor = if (isDark) Color(rgbColor).copy(alpha = 0.15f) else Color(rgbColor).copy(alpha = 0.12f)
+                            }
+                        }
+                    }
+                },
+                onError = { cardBgColor = defaultCardColor }
+            )
             Spacer(modifier = Modifier.height(4.dp))
-            Text(text = displayName, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
+            Text(text = displayName, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
             Text(text = "#${item.id}", fontSize = 11.sp, color = Color.Gray)
         }
     }
@@ -294,7 +278,7 @@ fun FavoriteTabScreen() {
 fun ItemTabScreen() {
     val scope = rememberCoroutineScope()
     val itemList = remember { mutableStateListOf<NamedResource>() }
-    var offset by remember { mutableIntStateOf(0) }
+    var offset by remember { mutableStateOf(0) }
     var isItemLoading by remember { mutableStateOf(false) }
     val gridState = rememberLazyGridState()
 
@@ -312,7 +296,7 @@ fun ItemTabScreen() {
                         try {
                             val data = RetrofitClient.apiService.getItemNames(r.id)
                             val cn = data.names.find { it.language.name == "zh-Hans" || it.language.name == "zh-hant" }?.name
-                            if (cn != null) TranslationCache.itemCnMap[r.id] = cn
+                            if (cn != null) TranslationCache.putItem(r.id, cn)
                         } catch (e: Exception) {}
                     }
                 }

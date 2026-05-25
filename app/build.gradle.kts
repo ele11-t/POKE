@@ -80,4 +80,8 @@ dependencies {
 
     // 🎨 调色盘黑科技
     implementation(libs.palette.ktx)
+
+    // 🚨 引入 Compose ViewModel 支持
+    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.7.0")
+
 }
