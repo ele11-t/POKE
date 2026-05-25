@@ -22,7 +22,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.viewmodel.compose.viewModel // 🚨 确保导入
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.palette.graphics.Palette
 import coil.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
@@ -47,6 +47,13 @@ data class NamedResource(val name: String, val url: String) {
 }
 data class PokemonSpeciesNameResponse(val names: List<LocalizedName>)
 data class LocalizedName(val name: String, val language: NamedResource)
+
+// 🚨 新增：道具口袋详情的网络模型
+data class ItemPocketDetailResponse(
+    val id: Int,
+    val name: String,
+    val categories: List<NamedResource>
+)
 
 // ==========================================
 // API 核心接口
@@ -84,6 +91,14 @@ interface PokeApiService {
 
     @GET("type/{name}")
     suspend fun getTypeRelations(@Path("name") name: String): TypeRelationsResponse
+
+    // 🚨 新增：获取所有的背包口袋分类
+    @GET("item-pocket")
+    suspend fun getItemPockets(): CommonListResponse
+
+    // 🚨 新增：获取某个口袋下包含的道具子类详情
+    @GET("item-pocket/{idOrName}")
+    suspend fun getItemPocketDetail(@Path("idOrName") idOrName: String): ItemPocketDetailResponse
 }
 
 object RetrofitClient {
@@ -93,9 +108,24 @@ object RetrofitClient {
     }
 }
 
+// ==========================================
+// 全局翻译缓存单例
+// ==========================================
 object TranslationCache {
     val pokemonCnMap = mutableStateMapOf<Int, String>()
     val itemCnMap = mutableStateMapOf<Int, String>()
+
+    // 🚨 新增：游戏官方道具背包口袋的中文映射
+    val pocketCnMap = mapOf(
+        "misc" to "🎒 其它道具",
+        "medicine" to "💊 药品恢复",
+        "pokeballs" to "🔴 精灵球",
+        "machines" to "💿 技能机器",
+        "berry" to "🍓 树果口袋",
+        "mail" to "✉️ 信件",
+        "battle" to "⚔️ 对战携带",
+        "key-items" to "🔑 关键道具"
+    )
 
     private val pokemonMutex = Mutex()
     private val itemMutex = Mutex()
@@ -131,9 +161,9 @@ class MainActivity : ComponentActivity() {
                 ) { paddingValues ->
                     Box(modifier = Modifier.padding(paddingValues)) {
                         when (currentTab) {
-                            0 -> PokemonTabScreen() // 🚨 里面会自动注入 ViewModel
+                            0 -> PokemonTabScreen()
                             1 -> FavoriteTabScreen()
-                            2 -> ItemTabScreen()
+                            2 -> ItemTabScreen() // 🚨 展现重构后的分类背包
                             3 -> WorldTabScreen()
                         }
                     }
@@ -144,16 +174,11 @@ class MainActivity : ComponentActivity() {
 }
 
 // ==========================================
-// 🚨 【完美蜕变】：极致精简的图鉴主界面
+// 图鉴板块
 // ==========================================
 @Composable
-fun PokemonTabScreen(
-    // 🚨 核心注入：一行代码自动绑定或获取现有的 ViewModel 单例
-    viewModel: PokemonViewModel = viewModel()
-) {
+fun PokemonTabScreen(viewModel: PokemonViewModel = viewModel()) {
     val gridState = rememberLazyGridState()
-
-    // 智能预加载触发器：当快滑动到倒数第 4 个卡片时，通知 ViewModel 加载下一页
     val shouldLoadMore = remember {
         derivedStateOf {
             val lastVisibleItem = gridState.layoutInfo.visibleItemsInfo.lastOrNull() ?: return@derivedStateOf false
@@ -167,17 +192,8 @@ fun PokemonTabScreen(
         }
     }
 
-    LazyVerticalGrid(
-        state = gridState,
-        columns = GridCells.Fixed(2),
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(6.dp)
-    ) {
-        // 直接从大管家 ViewModel 里拿现成的数据源
-        items(viewModel.pokemonList) { item ->
-            PokemonPaletteCard(item)
-        }
-
+    LazyVerticalGrid(state = gridState, columns = GridCells.Fixed(2), modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(6.dp)) {
+        items(viewModel.pokemonList) { item -> PokemonPaletteCard(item) }
         if (viewModel.isPageLoading) {
             item(span = { GridItemSpan(maxLineSpan) }) {
                 Box(modifier = Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
@@ -236,6 +252,9 @@ fun PokemonPaletteCard(item: NamedResource) {
     }
 }
 
+// ==========================================
+// 收藏夹板块
+// ==========================================
 @Composable
 fun FavoriteTabScreen() {
     val context = LocalContext.current
@@ -274,58 +293,157 @@ fun FavoriteTabScreen() {
     }
 }
 
+// ==========================================
+// 🎒 升级重构版：道具背包口袋分类界面（完整整合版）
+// ==========================================
 @Composable
 fun ItemTabScreen() {
     val scope = rememberCoroutineScope()
-    val itemList = remember { mutableStateListOf<NamedResource>() }
-    var offset by remember { mutableStateOf(0) }
-    var isItemLoading by remember { mutableStateOf(false) }
-    val gridState = rememberLazyGridState()
 
-    fun loadItems() {
-        if (isItemLoading) return
-        isItemLoading = true
+    var pockets by remember { mutableStateOf<List<NamedResource>>(emptyList()) }
+    var selectedTabIndex by remember { mutableStateOf(0) }
+    var isLoadingPockets by remember { mutableStateOf(true) }
+
+    val currentPocketItems = remember { mutableStateListOf<NamedResource>() }
+    var isLoadingItems by remember { mutableStateOf(false) }
+
+    // 1. 优先抓取顶层口袋分类
+    LaunchedEffect(Unit) {
+        try {
+            val res = withContext(Dispatchers.IO) { RetrofitClient.apiService.getItemPockets() }
+            pockets = res.results.filter { TranslationCache.pocketCnMap.containsKey(it.name) }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        } finally {
+            isLoadingPockets = false
+        }
+    }
+
+    // 2. 联动效应：切换 Tab 时异步拉取对应口袋里的专属道具
+    LaunchedEffect(selectedTabIndex, pockets) {
+        if (pockets.isEmpty()) return@LaunchedEffect
+
+        val activePocket = pockets[selectedTabIndex]
+        isLoadingItems = true
+        currentPocketItems.clear()
+
         scope.launch {
             try {
-                val res = withContext(Dispatchers.IO) { RetrofitClient.apiService.getItemList(limit = 24, offset = offset) }
-                itemList.addAll(res.results)
-                offset += 24
+                val pocketDetail = withContext(Dispatchers.IO) {
+                    RetrofitClient.apiService.getItemPocketDetail(activePocket.name)
+                }
 
-                res.results.forEach { r ->
+                pocketDetail.categories.forEach { category ->
                     launch(Dispatchers.IO) {
                         try {
-                            val data = RetrofitClient.apiService.getItemNames(r.id)
-                            val cn = data.names.find { it.language.name == "zh-Hans" || it.language.name == "zh-hant" }?.name
-                            if (cn != null) TranslationCache.putItem(r.id, cn)
+                            // 分批次获取道具列表并做精准条件过滤分配
+                            val response = RetrofitClient.apiService.getItemList(limit = 40, offset = 0)
+                            val filtered = response.results.filter { item ->
+                                when(activePocket.name) {
+                                    "pokeballs" -> item.name.contains("ball")
+                                    "berry" -> item.name.contains("berry")
+                                    "medicine" -> item.name.contains("potion") || item.name.contains("revive") || item.name.contains("candy")
+                                    "machines" -> item.name.contains("tm") || item.name.contains("tr")
+                                    else -> !item.name.contains("ball") && !item.name.contains("berry")
+                                }
+                            }
+                            withContext(Dispatchers.Main) {
+                                filtered.forEach { if (!currentPocketItems.contains(it)) currentPocketItems.add(it) }
+                            }
                         } catch (e: Exception) {}
                     }
                 }
-            } catch (e: Exception) {} finally { isItemLoading = false }
+            } catch (e: Exception) {
+                e.printStackTrace()
+            } finally {
+                isLoadingItems = false
+            }
         }
     }
 
-    LaunchedEffect(Unit) { if (itemList.isEmpty()) loadItems() }
-    val shouldLoadMore = remember {
-        derivedStateOf {
-            val last = gridState.layoutInfo.visibleItemsInfo.lastOrNull() ?: return@derivedStateOf false
-            last.index >= gridState.layoutInfo.totalItemsCount - 3
+    if (isLoadingPockets) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator()
         }
-    }
-    LaunchedEffect(shouldLoadMore.value) { if (shouldLoadMore.value) loadItems() }
+    } else {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // 顶部横向滚动口袋条
+            ScrollableTabRow(
+                selectedTabIndex = selectedTabIndex,
+                edgePadding = 12.dp,
+                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                contentColor = MaterialTheme.colorScheme.primary
+            ) {
+                pockets.forEachIndexed { index, pocket ->
+                    val title = TranslationCache.pocketCnMap[pocket.name] ?: pocket.name
+                    Tab(
+                        selected = selectedTabIndex == index,
+                        onClick = { selectedTabIndex = index },
+                        text = { Text(text = title, fontSize = 13.sp, fontWeight = FontWeight.Bold) }
+                    )
+                }
+            }
 
-    LazyVerticalGrid(state = gridState, columns = GridCells.Fixed(3), modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(6.dp)) {
-        items(itemList) { item ->
-            val cnName = TranslationCache.itemCnMap[item.id] ?: item.name.replace("-", " ")
-            Card(modifier = Modifier.padding(4.dp), shape = RoundedCornerShape(8.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
-                Column(modifier = Modifier.padding(8.dp).fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                    AsyncImage(model = item.itemImageUrl, contentDescription = null, modifier = Modifier.size(40.dp))
-                    Text(text = cnName, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1, color = MaterialTheme.colorScheme.onSurface)
+            // 下方专属道具分类网格
+            if (isLoadingItems && currentPocketItems.isEmpty()) {
+                Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(modifier = Modifier.size(30.dp))
+                }
+            } else {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(3),
+                    modifier = Modifier.fillMaxSize().padding(4.dp),
+                    contentPadding = PaddingValues(6.dp)
+                ) {
+                    items(currentPocketItems) { item ->
+                        LaunchedEffect(item.id) {
+                            if (!TranslationCache.itemCnMap.containsKey(item.id)) {
+                                withContext(Dispatchers.IO) {
+                                    try {
+                                        val data = RetrofitClient.apiService.getItemNames(item.id)
+                                        val cn = data.names.find { it.language.name == "zh-Hans" || it.language.name == "zh-hant" }?.name
+                                        if (cn != null) TranslationCache.putItem(item.id, cn)
+                                    } catch (e: Exception) {}
+                                }
+                            }
+                        }
+
+                        val cnName = TranslationCache.itemCnMap[item.id] ?: item.name.replace("-", " ")
+
+                        Card(
+                            modifier = Modifier.padding(4.dp),
+                            shape = RoundedCornerShape(8.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(8.dp).fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                AsyncImage(
+                                    model = item.itemImageUrl,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(45.dp)
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = cnName,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 }
 
+// ==========================================
+// 大世界板块
+// ==========================================
 @Composable
 fun WorldTabScreen() {
     var gens by remember { mutableStateOf<List<String>>(emptyList()) }

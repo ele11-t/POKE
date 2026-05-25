@@ -5,7 +5,7 @@ import androidx.room.*
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "fav_pokemon")
-data class FavPokemonEntity(
+data class FavPokemon(
     @PrimaryKey val id: Int,
     val name: String,
     val imageUrl: String
@@ -14,19 +14,22 @@ data class FavPokemonEntity(
 @Dao
 interface FavPokemonDao {
     @Query("SELECT * FROM fav_pokemon")
-    fun getAllFavoritesFlow(): Flow<List<FavPokemonEntity>>
+    fun getAllFavoritesFlow(): Flow<List<FavPokemon>>
 
     @Query("SELECT EXISTS(SELECT 1 FROM fav_pokemon WHERE id = :id)")
-    fun isFavoriteFlow(id: Int): Flow<Boolean>
+    suspend fun isFavorite(id: Int): Boolean
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertFav(pokemon: FavPokemonEntity): Long
+    suspend fun insert(pokemon: FavPokemon)
+
+    @Query("DELETE FROM fav_pokemon WHERE id = :id")
+    suspend fun deleteById(id: Int)
 
     @Delete
-    suspend fun deleteFav(pokemon: FavPokemonEntity): Int
+    suspend fun deleteFav(pokemon: FavPokemon)
 }
 
-@Database(entities = [FavPokemonEntity::class], version = 1, exportSchema = false)
+@Database(entities = [FavPokemon::class], version = 1, exportSchema = false)
 abstract class PokeDatabase : RoomDatabase() {
     abstract fun favPokemonDao(): FavPokemonDao
 
