@@ -4,6 +4,7 @@ import android.graphics.drawable.BitmapDrawable
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -48,7 +49,6 @@ data class NamedResource(val name: String, val url: String) {
 data class PokemonSpeciesNameResponse(val names: List<LocalizedName>)
 data class LocalizedName(val name: String, val language: NamedResource)
 
-// 🚨 新增：道具口袋详情的网络模型
 data class ItemPocketDetailResponse(
     val id: Int,
     val name: String,
@@ -92,11 +92,9 @@ interface PokeApiService {
     @GET("type/{name}")
     suspend fun getTypeRelations(@Path("name") name: String): TypeRelationsResponse
 
-    // 🚨 新增：获取所有的背包口袋分类
     @GET("item-pocket")
     suspend fun getItemPockets(): CommonListResponse
 
-    // 🚨 新增：获取某个口袋下包含的道具子类详情
     @GET("item-pocket/{idOrName}")
     suspend fun getItemPocketDetail(@Path("idOrName") idOrName: String): ItemPocketDetailResponse
 }
@@ -115,7 +113,6 @@ object TranslationCache {
     val pokemonCnMap = mutableStateMapOf<Int, String>()
     val itemCnMap = mutableStateMapOf<Int, String>()
 
-    // 🚨 新增：游戏官方道具背包口袋的中文映射
     val pocketCnMap = mapOf(
         "misc" to "🎒 其它道具",
         "medicine" to "💊 药品恢复",
@@ -161,9 +158,9 @@ class MainActivity : ComponentActivity() {
                 ) { paddingValues ->
                     Box(modifier = Modifier.padding(paddingValues)) {
                         when (currentTab) {
-                            0 -> PokemonTabScreen()
+                            0 -> PokemonTabScreen() // 🚨 内部集成了找回的搜索框
                             1 -> FavoriteTabScreen()
-                            2 -> ItemTabScreen() // 🚨 展现重构后的分类背包
+                            2 -> ItemTabScreen()
                             3 -> WorldTabScreen()
                         }
                     }
@@ -174,13 +171,31 @@ class MainActivity : ComponentActivity() {
 }
 
 // ==========================================
-// 图鉴板块
+// 🚨 图鉴板块（高能修复：找回搜索框并整合增量分页）
 // ==========================================
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PokemonTabScreen(viewModel: PokemonViewModel = viewModel()) {
+    // 搜索词状态
+    var searchQuery by remember { mutableStateOf("") }
     val gridState = rememberLazyGridState()
+
+    // 根据搜索框实时过滤本地已加载的列表（同时支持拼音/英文名与中文名过滤）
+    val filteredPokemonList = remember(searchQuery, viewModel.pokemonList, TranslationCache.pokemonCnMap.size) {
+        if (searchQuery.isBlank()) {
+            viewModel.pokemonList
+        } else {
+            viewModel.pokemonList.filter { item ->
+                val cnName = TranslationCache.pokemonCnMap[item.id] ?: ""
+                item.name.contains(searchQuery, ignoreCase = true) || cnName.contains(searchQuery)
+            }
+        }
+    }
+
+    // 触底加载更多逻辑（只有在非搜索状态下才触发分页，防止干扰搜索结果）
     val shouldLoadMore = remember {
         derivedStateOf {
+            if (searchQuery.isNotBlank()) return@derivedStateOf false
             val lastVisibleItem = gridState.layoutInfo.visibleItemsInfo.lastOrNull() ?: return@derivedStateOf false
             lastVisibleItem.index >= gridState.layoutInfo.totalItemsCount - 4
         }
@@ -192,12 +207,50 @@ fun PokemonTabScreen(viewModel: PokemonViewModel = viewModel()) {
         }
     }
 
-    LazyVerticalGrid(state = gridState, columns = GridCells.Fixed(2), modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(6.dp)) {
-        items(viewModel.pokemonList) { item -> PokemonPaletteCard(item) }
-        if (viewModel.isPageLoading) {
-            item(span = { GridItemSpan(maxLineSpan) }) {
-                Box(modifier = Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(modifier = Modifier.size(30.dp))
+    Column(modifier = Modifier.fillMaxSize()) {
+        // 🔍 闪亮归来的现代搜索栏
+        TextField(
+            value = searchQuery,
+            onValueChange = { searchQuery = it },
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            placeholder = { Text("输入宝可梦中文名或英文名...", fontSize = 14.sp) },
+            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+            trailingIcon = {
+                if (searchQuery.isNotBlank()) {
+                    IconButton(onClick = { searchQuery = "" }) {
+                        Icon(Icons.Default.Clear, contentDescription = null)
+                    }
+                }
+            },
+            singleLine = true,
+            colors = TextFieldDefaults.colors(
+                focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                focusedIndicatorColor = Color.Transparent,
+                unfocusedIndicatorColor = Color.Transparent
+            ),
+            shape = RoundedCornerShape(10.dp)
+        )
+
+        // 下方网格图鉴列表
+        LazyVerticalGrid(
+            state = gridState,
+            columns = GridCells.Fixed(2),
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(6.dp)
+        ) {
+            items(filteredPokemonList) { item ->
+                PokemonPaletteCard(item)
+            }
+
+            // 只有在加载中且没有搜索时，才显示底部的加载进度条
+            if (viewModel.isPageLoading && searchQuery.isBlank()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Box(modifier = Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(modifier = Modifier.size(30.dp))
+                    }
                 }
             }
         }
@@ -210,6 +263,19 @@ fun PokemonPaletteCard(item: NamedResource) {
     val isDark = isSystemInDarkTheme()
     val defaultCardColor = MaterialTheme.colorScheme.surfaceVariant
     var cardBgColor by remember { mutableStateOf(defaultCardColor) }
+
+    // 异步触发中文翻译加载
+    LaunchedEffect(item.id) {
+        if (!TranslationCache.pokemonCnMap.containsKey(item.id)) {
+            withContext(Dispatchers.IO) {
+                try {
+                    val sp = RetrofitClient.apiService.getPokemonSpeciesNames(item.id)
+                    val cn = sp.names.find { it.language.name == "zh-Hans" || it.language.name == "zh-hant" }?.name
+                    if (cn != null) TranslationCache.putPokemon(item.id, cn)
+                } catch (e: Exception) {}
+            }
+        }
+    }
 
     val displayName = TranslationCache.pokemonCnMap[item.id] ?: item.name.replaceFirstChar { it.uppercase() }
 
@@ -294,7 +360,7 @@ fun FavoriteTabScreen() {
 }
 
 // ==========================================
-// 🎒 升级重构版：道具背包口袋分类界面（完整整合版）
+// 道具背包口袋分类界面
 // ==========================================
 @Composable
 fun ItemTabScreen() {
@@ -307,7 +373,6 @@ fun ItemTabScreen() {
     val currentPocketItems = remember { mutableStateListOf<NamedResource>() }
     var isLoadingItems by remember { mutableStateOf(false) }
 
-    // 1. 优先抓取顶层口袋分类
     LaunchedEffect(Unit) {
         try {
             val res = withContext(Dispatchers.IO) { RetrofitClient.apiService.getItemPockets() }
@@ -319,7 +384,6 @@ fun ItemTabScreen() {
         }
     }
 
-    // 2. 联动效应：切换 Tab 时异步拉取对应口袋里的专属道具
     LaunchedEffect(selectedTabIndex, pockets) {
         if (pockets.isEmpty()) return@LaunchedEffect
 
@@ -336,7 +400,6 @@ fun ItemTabScreen() {
                 pocketDetail.categories.forEach { category ->
                     launch(Dispatchers.IO) {
                         try {
-                            // 分批次获取道具列表并做精准条件过滤分配
                             val response = RetrofitClient.apiService.getItemList(limit = 40, offset = 0)
                             val filtered = response.results.filter { item ->
                                 when(activePocket.name) {
@@ -367,7 +430,6 @@ fun ItemTabScreen() {
         }
     } else {
         Column(modifier = Modifier.fillMaxSize()) {
-            // 顶部横向滚动口袋条
             ScrollableTabRow(
                 selectedTabIndex = selectedTabIndex,
                 edgePadding = 12.dp,
@@ -384,7 +446,6 @@ fun ItemTabScreen() {
                 }
             }
 
-            // 下方专属道具分类网格
             if (isLoadingItems && currentPocketItems.isEmpty()) {
                 Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(modifier = Modifier.size(30.dp))
@@ -469,7 +530,7 @@ fun WorldTabScreen() {
             items(gens) { gen -> Text("• ${gen.uppercase()}", fontSize = 12.sp, modifier = Modifier.padding(3.dp), color = MaterialTheme.colorScheme.onSurface) }
             item { Spacer(modifier = Modifier.height(12.dp)); Text("🗺️ 世界地区 (Regions)", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface) }
             items(regions) { reg -> Text("📍 ${reg.uppercase()} 地区", fontSize = 12.sp, modifier = Modifier.padding(3.dp), color = MaterialTheme.colorScheme.onSurface) }
-            item { Spacer(modifier = Modifier.height(12.dp)); Text("⚔️ 核心特性特性库 (Abilities)", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface) }
+            item { Spacer(modifier = Modifier.height(12.dp)); Text("⚔️ 核心特性特性库 (Abilities)", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary) }
             items(abilities) { ab ->
                 Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(4.dp), modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
                     Text(text = "⚡ " + ab.replace("-", " ").uppercase(), fontSize = 12.sp, modifier = Modifier.padding(6.dp), color = MaterialTheme.colorScheme.onSurface)
